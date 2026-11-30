@@ -71,8 +71,8 @@ type TelemostTransport struct {
 
 	cookies       string
 	conferenceURL string
-	userID        string
 	isExitNode    bool
+	httpClient    *http.Client
 
 	roomID           string
 	peerID           string
@@ -276,13 +276,8 @@ func (t *TelemostTransport) Start() error {
 	if err := t.BaseTransport.Start(); err != nil {
 		return err
 	}
-	if t.conferenceURL == "" {
-		t.userID = extractUserIDFromCookie(t.cookies)
-		if t.userID == "" {
-			return fmt.Errorf("failed to extract user ID from cookies")
-		}
-	} else if t.cookies != "" {
-		t.userID = extractUserIDFromCookie(t.cookies)
+	if t.conferenceURL == "" && telemostSessionCookie(t.cookies) == "" {
+		return fmt.Errorf("Yandex session cookies are required to create a conference")
 	}
 	if err := t.getConnectionInfo(); err != nil {
 		return fmt.Errorf("failed to get connection info: %w", err)
@@ -312,7 +307,10 @@ func (t *TelemostTransport) Stop() error {
 }
 
 func (t *TelemostTransport) getConnectionInfo() error {
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := t.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
 	var apiURL, method string
 	if t.conferenceURL != "" {
 		encodedURL := url.QueryEscape(t.conferenceURL)
@@ -336,7 +334,7 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	req.Header.Set("Connection", "keep-alive")
 	if method == "POST" {
 		req.Header.Set("Cookie", t.cookies)
-		req.Header.Set("X-Uid", t.userID)
+		// the api selects the account from its session cookies. session_id is an opaque credential, not an account uid, passing it as x-uid. makes an otherwise authenticated create request return 401.
 	}
 	req.Header.Set("Origin", "https://telemost.yandex.ru")
 	req.Header.Set("Referer", "https://telemost.yandex.ru/")
@@ -3174,7 +3172,7 @@ func (t *TelemostTransport) keepAliveLoop() {
 	}
 }
 
-func extractUserIDFromCookie(cookies string) string {
+func telemostSessionCookie(cookies string) string {
 	for _, part := range strings.Split(cookies, ";") {
 		part = strings.TrimSpace(part)
 		if strings.HasPrefix(part, "Session_id=") {
