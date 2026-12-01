@@ -15,9 +15,10 @@ import (
 
 // The node wizard for the iOS app: the same Node* calls the Android bridge
 // makes (SSH to the person's VDS, the pinned node-install.sh, the channel's
-// documents and rooms), each answering JSON - {"ok":true,...} or
-// {"ok":false,"error":...} with the flags the wizard reads (hostKey, trust,
-// mismatch, sudo, captcha). The calls block; the app makes them off its main
+// rooms), each answering JSON - {"ok":true,...} or {"ok":false,"error":...}
+// with the flags the wizard reads (hostKey, trust, mismatch, sudo). The iOS
+// app never signs in to a third-party service, so no call here takes or sends
+// a sign-in: the "cookies" arguments of the shared mobile package stay empty. The calls block; the app makes them off its main
 // thread, one at a time. Free every result with OpenFluxFreeString.
 
 func goBool(b C.int) bool { return b != 0 }
@@ -46,15 +47,15 @@ func OpenFluxNodeDisconnect() { mobile.NodeDisconnect() }
 func OpenFluxNodeNewChannel() *C.char { return C.CString(mobile.NodeNewChannel()) }
 
 //export OpenFluxNodePlan
-func OpenFluxNodePlan(channel *C.char, port C.int, transportsJSON *C.char, withCookies, autoUpdate C.int, mode *C.char) *C.char {
+func OpenFluxNodePlan(channel *C.char, port C.int, transportsJSON *C.char, autoUpdate C.int, mode *C.char) *C.char {
 	return C.CString(mobile.NodePlan(C.GoString(channel), int(port), C.GoString(transportsJSON),
-		goBool(withCookies), goBool(autoUpdate), C.GoString(mode)))
+		false, goBool(autoUpdate), C.GoString(mode)))
 }
 
 //export OpenFluxNodeApply
-func OpenFluxNodeApply(channel, transportsJSON, key *C.char, port C.int, autoUpdate C.int, sudoPassword, cookieHeader, mode *C.char) *C.char {
+func OpenFluxNodeApply(channel, transportsJSON, key *C.char, port C.int, autoUpdate C.int, sudoPassword, mode *C.char) *C.char {
 	return C.CString(mobile.NodeApply(C.GoString(channel), C.GoString(transportsJSON), C.GoString(key), int(port),
-		goBool(autoUpdate), C.GoString(sudoPassword), C.GoString(cookieHeader), C.GoString(mode)))
+		goBool(autoUpdate), C.GoString(sudoPassword), "", C.GoString(mode)))
 }
 
 //export OpenFluxNodeShowChannel
@@ -63,15 +64,9 @@ func OpenFluxNodeShowChannel(channel, sudoPassword *C.char) *C.char {
 }
 
 //export OpenFluxNodeSetTransports
-func OpenFluxNodeSetTransports(channel, transportsJSON, cookieHeader, sudoPassword, mode *C.char) *C.char {
-	return C.CString(mobile.NodeSetTransports(C.GoString(channel), C.GoString(transportsJSON), C.GoString(cookieHeader),
+func OpenFluxNodeSetTransports(channel, transportsJSON, sudoPassword, mode *C.char) *C.char {
+	return C.CString(mobile.NodeSetTransports(C.GoString(channel), C.GoString(transportsJSON), "",
 		C.GoString(sudoPassword), C.GoString(mode)))
-}
-
-//export OpenFluxNodePushSignIn
-func OpenFluxNodePushSignIn(channel, transportsJSON, cookieHeader, sudoPassword *C.char) *C.char {
-	return C.CString(mobile.NodePushSignIn(C.GoString(channel), C.GoString(transportsJSON), C.GoString(cookieHeader),
-		C.GoString(sudoPassword)))
 }
 
 //export OpenFluxNodeRemove
@@ -84,6 +79,10 @@ func OpenFluxNodeUpgrade(sudoPassword *C.char) *C.char {
 	return C.CString(mobile.NodeUpgrade(C.GoString(sudoPassword)))
 }
 
+// OpenFluxNodeCheckDocument checks a pasted Yandex document the way a visitor
+// without an account opens it: that it is the editor and anyone with the link
+// may edit. Nothing is signed in and no cookie is sent.
+//
 //export OpenFluxNodeCheckDocument
 func OpenFluxNodeCheckDocument(documentURL *C.char) *C.char {
 	return C.CString(mobile.NodeCheckDocument(C.GoString(documentURL)))

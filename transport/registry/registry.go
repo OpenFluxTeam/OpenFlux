@@ -18,8 +18,6 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
 	"github.com/p1neappleXpress/OpenFlux/transport/cupsonline"
-	"github.com/p1neappleXpress/OpenFlux/transport/mailru"
-	"github.com/p1neappleXpress/OpenFlux/transport/oneme"
 	"github.com/p1neappleXpress/OpenFlux/transport/yandex"
 )
 
@@ -96,7 +94,7 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 	case "boards":
 		return yandex.NewBoardsTransport(url, base), nil
 	case "mailru":
-		return mailru.NewMailruDocsTransport(url, base), nil
+		return newMailru(url, base)
 	case "cupsonline":
 		// Stripes over its rooms itself when the room list says so (see
 		// transport.PackRooms); an old list keeps the old wire.
@@ -104,8 +102,7 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 	case "avito":
 		return avito.NewAvitoTransport(url, base, o.AvitoCookies, !roleParam(params, "exit", o.IsExit)), nil
 	case "oneme":
-		uid, _ := strconv.ParseInt(str("uid"), 10, 64)
-		return oneme.NewOneMeTransport(roleParam(params, "exit", o.IsExit), str("token"), uid, base), nil
+		return newOneMe(roleParam(params, "exit", o.IsExit), str("token"), str("uid"), base)
 	case "telemost":
 		return newTelemost(url, params, o), nil
 	case "script":

@@ -16,8 +16,8 @@ import (
 
 // OpenFluxStartStreamClient starts the SOCKS5 client on socksAddr in the
 // phpbox stream mode: the exit is a PHP node on an ordinary web host, reached
-// over a cups.online room (transportType "cupsonline", url the room's address)
-// or a Mail.ru document ("mailru", its public link). TCP only (ports 80 and
+// over a cups.online room (transportType "cupsonline", url the room's address).
+// The Mail.ru carrier is not in the iOS library (transport/registry). TCP only (ports 80 and
 // 443 at the exit); no key, no session. Returns a start code; the rest of the
 // client (OpenFluxStop, OpenFluxIsConnected, OpenFluxStatsJSON) is shared.
 //
