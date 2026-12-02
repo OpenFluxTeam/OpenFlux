@@ -133,6 +133,41 @@ func TestStripedFramesSurviveRelayCoordinateRounding(t *testing.T) {
 	}
 }
 
+func TestStripedFramesSurviveRelayCursorNoise(t *testing.T) {
+	f := newFakeCups(t)
+	f.locked(func() { f.jitterCursors = true })
+	exit, client := startStripedPair(t, fastConfig())
+	const n = 10
+	for _, path := range [][2]*peer{{client, exit}, {exit, client}} {
+		for i := 0; i < n; i++ {
+			f := make([]byte, 1600)
+			binary.BigEndian.PutUint32(f, uint32(i))
+			for j := 4; j < len(f); j++ {
+				f[j] = byte(i ^ j)
+			}
+			if err := path[0].Send(f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deadline := time.After(8 * time.Second)
+		for i := 0; i < n; i++ {
+			select {
+			case b := <-path[1].got:
+				if len(b) != 1600 || int(binary.BigEndian.Uint32(b)) != i {
+					t.Fatalf("frame %d mismatch: len=%d", i, len(b))
+				}
+				for j := 4; j < len(b); j++ {
+					if b[j] != byte(i^j) {
+						t.Fatalf("frame %d corrupted at byte %d: got %02x want %02x", i, j, b[j], byte(i^j))
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for frame %d/%d", i, n)
+			}
+		}
+	}
+}
+
 func expectInOrderCounting(t *testing.T, p *peer, n int, within time.Duration, got *atomic.Int64) {
 	if raceEnabled {
 		within *= 4 // a runner under -race is 5-10x slower

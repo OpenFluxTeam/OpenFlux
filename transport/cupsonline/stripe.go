@@ -59,7 +59,7 @@ func (t *CupsonlineTransport) startStripe() error {
 }
 
 func stripeMessageBytes(maxMessageData int) int {
-	return maxMessageData * stripedBytesPerNumber / bytesPerNumber
+	return min(maxMessageData*stripedBytesPerNumber/bytesPerNumber, 2560)
 }
 
 // cupsLane is one room as a stripe lane. The room's connection is run by the

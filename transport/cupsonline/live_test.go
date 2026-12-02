@@ -232,3 +232,55 @@ func TestLiveThroughputCalibrate(t *testing.T) {
 	}
 	exit.Stop()
 }
+
+// TestLiveCupsStriped verifies noise-immune striped framing against live cups.online.
+func TestLiveCupsStriped(t *testing.T) {
+	if os.Getenv("OPENFLUX_CUPS_LIVE") == "" {
+		t.Skip("set OPENFLUX_CUPS_LIVE=1 to run against the real cups.online")
+	}
+	cfg := DefaultCupsonlineConfig()
+	cfg.NumRooms = 4
+	cfg.StatsInterval = time.Hour
+	t.Setenv("CUPS_STRIPE", "1")
+
+	exit := mustStart(t, "", false, cfg)
+	defer exit.Stop()
+	client := mustStart(t, exit.RoomList(), true, cfg)
+	defer client.Stop()
+	waitFor(t, 60*time.Second, "all striped channels up", func() bool {
+		return allConnected(exit) && allConnected(client)
+	})
+
+	for _, dir := range []struct {
+		name     string
+		from, to *peer
+	}{
+		{"client->exit", client, exit},
+		{"exit->client", exit, client},
+	} {
+		const n = 20
+		var want [][]byte
+		for i := 0; i < n; i++ {
+			f := make([]byte, 1600)
+			f[0] = byte(i)
+			for j := 1; j < len(f); j++ {
+				f[j] = byte(i*31 + j)
+			}
+			want = append(want, f)
+			if err := dir.from.Send(f); err != nil {
+				t.Fatalf("%s send %d: %v", dir.name, i, err)
+			}
+		}
+		deadline := time.After(30 * time.Second)
+		for i := 0; i < n; i++ {
+			select {
+			case got := <-dir.to.got:
+				if !bytes.Equal(got, want[i]) {
+					t.Fatalf("%s frame %d corrupted: len=%d", dir.name, i, len(got))
+				}
+			case <-deadline:
+				t.Fatalf("%s timed out at frame %d/%d", dir.name, i, n)
+			}
+		}
+	}
+}

@@ -43,6 +43,7 @@ type fakeCups struct {
 	created              int
 	maxCursors           int
 	roundWideCoordinates bool
+	jitterCursors        bool
 	// dropEvery > 0 swallows every dropEvery-th cursor update instead of
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
@@ -235,6 +236,7 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				f.mu.Lock()
 				roundCoordinates := f.roundWideCoordinates
+				jitterCursors := f.jitterCursors
 				f.mu.Unlock()
 				cursors := make([]any, len(d.Cursors))
 				for i, cur := range d.Cursors {
@@ -247,6 +249,11 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 					}
 					if roundCoordinates {
 						row, col = int64(float32(row)), int64(float32(col))
+					}
+					if jitterCursors && i > 0 {
+						// Deterministic signed jitter spanning [-10000, +10000].
+						row += int64((i*7919)%20001) - 10000
+						col += int64((i*104729)%20001) - 10000
 					}
 					cursors[i] = map[string]any{"row": row, "column": col}
 				}

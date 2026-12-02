@@ -1192,10 +1192,16 @@ func (w *cupsWS) writeCursors(cursors []map[string]interface{}, id int64) error 
 
 const (
 	bytesPerNumber = 6 // Original format, also used by existing PHP exits.
-	// Live relays can round wide coordinates. Keep the new wire to two data
-	// bytes per coordinate, with the next bit marking the encoding.
+	// Live relays add ±10,000 jitter to cursors[1:] and may also round wide
+	// coordinates as float32. Shifting 16 data bits left by 15 with a +0x4000
+	// midpoint and a 1<<31 marker keeps every encoded value in [0x80004000,
+	// 0xFFFFC000] (18 significant bits <= float32's 24-bit mantissa), stays
+	// strictly below legacy 6-byte non-empty chunks (>= 1<<32), and survives
+	// any additive noise in [-16384, +16383] with zero bit errors.
 	stripedBytesPerNumber = 2
-	stripedCursorMarker   = 1 << (8 * stripedBytesPerNumber)
+	stripedCursorShift    = 15
+	stripedCursorBias     = uint64(1) << (stripedCursorShift - 1) // 0x4000 = 16384
+	stripedCursorMarker   = uint64(1) << (8*stripedBytesPerNumber + stripedCursorShift)
 )
 
 // cursorsFromBytes packs a blob into {row, column} integer pairs. The data
@@ -1209,15 +1215,17 @@ func cursorsFromBytes(blob []byte) []map[string]interface{} {
 
 func cursorsFromBytesWidth(blob []byte, width int) []map[string]interface{} {
 	nums := packNumbersWidth(blob, width)
-	marker := uint64(0)
-	if width == stripedBytesPerNumber {
-		marker = stripedCursorMarker
+	encode := func(x uint64) uint64 {
+		if width == stripedBytesPerNumber {
+			return stripedCursorMarker | (x << stripedCursorShift) | stripedCursorBias
+		}
+		return x
 	}
 	cursors := make([]map[string]interface{}, 0, (len(nums)+1)/2)
 	for i := 0; i < len(nums); i += 2 {
-		c := map[string]interface{}{"row": marker | nums[i], "column": marker}
+		c := map[string]interface{}{"row": encode(nums[i]), "column": encode(0)}
 		if i+1 < len(nums) {
-			c["column"] = marker | nums[i+1]
+			c["column"] = encode(nums[i+1])
 		}
 		cursors = append(cursors, c)
 	}
@@ -1354,14 +1362,14 @@ func (w *cupsWS) handleReply(raw []byte) {
 	}
 	width := bytesPerNumber
 	// The first coordinate begins with the nonzero chunk length. In the
-	// original six-byte format it is therefore at least 1<<32.
+	// original six-byte format it is therefore at least 1<<32 (= 2*stripedCursorMarker).
 	if w.framed && nums[0] >= stripedCursorMarker && nums[0] < 2*stripedCursorMarker {
 		width = stripedBytesPerNumber
 		for i, v := range nums {
 			if v < stripedCursorMarker || v >= 2*stripedCursorMarker {
 				return
 			}
-			nums[i] = v - stripedCursorMarker
+			nums[i] = (v - stripedCursorMarker) >> stripedCursorShift
 		}
 	}
 	decoded := bytesFromNumbersWidth(nums, width)
