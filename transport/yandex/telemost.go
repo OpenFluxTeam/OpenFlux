@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -344,7 +345,9 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	req.Header.Set("User-Agent", telemostUserAgent)
 	req.Header.Set("X-Telemost-Client-Version", "211.2.0")
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("idempotency-key", t.idempotencyKey)
+	if method == http.MethodPost {
+		req.Header.Set("idempotency-key", t.idempotencyKey)
+	}
 
 	utils.Debugf("[Telemost] HTTP %s %s", method, apiURL)
 	resp, err := client.Do(req)
@@ -400,7 +403,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 				status = resp.StatusCode
 			}
 			utils.Debugf("[Telemost] WS dial failed (status %d): %v", status, err)
-			t.scheduleReconnect(attempt)
+			t.scheduleReconnect(attempt, false)
 			return
 		}
 		utils.Debugf("[Telemost] WS connected")
@@ -412,7 +415,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 			utils.Debugf("[Telemost] sendHello: %v", err)
 			_ = conn.Close()
 			t.SetConnected(false)
-			t.scheduleReconnect(attempt)
+			t.scheduleReconnect(attempt, false)
 			return
 		}
 		connectedAt := time.Now()
@@ -426,7 +429,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 				if time.Since(connectedAt) > 15*time.Second {
 					next = -1
 				}
-				t.scheduleReconnect(next)
+				t.scheduleReconnect(next, telemostNeedsRejoin(err))
 				return
 			}
 			if mt == websocket.TextMessage {
@@ -436,23 +439,35 @@ func (t *TelemostTransport) connectWS(attempt int) {
 	}()
 }
 
-func (t *TelemostTransport) scheduleReconnect(attempt int) {
-	next := attempt + 1
-	if !t.IsRunning() || next >= t.GetConfig().MaxReconnectAttempts {
+func telemostNeedsRejoin(err error) bool {
+	var closeErr *websocket.CloseError
+	return errors.As(err, &closeErr) && closeErr.Code == 4000 && closeErr.Text == "TIE-0003"
+}
+
+func (t *TelemostTransport) scheduleReconnect(attempt int, rejoin bool) {
+	for next := attempt + 1; t.IsRunning() && next < t.GetConfig().MaxReconnectAttempts; next++ {
+		d := reconnectBackoff(next)
+		utils.Debugf("[Telemost] reconnect in %v (attempt %d)", d, next)
+		select {
+		case <-time.After(d):
+		case <-t.Done():
+			return
+		}
+		if !t.IsRunning() {
+			return
+		}
+		t.stats.Reconnects.Add(1)
+		// The media endpoint rejected this participant. Join the same
+		// conference again before opening another socket with its credentials.
+		if rejoin {
+			if err := t.getConnectionInfo(); err != nil {
+				utils.Debugf("[Telemost] rejoin failed: %v", err)
+				continue
+			}
+		}
+		t.connectWS(next)
 		return
 	}
-	d := reconnectBackoff(next)
-	utils.Debugf("[Telemost] reconnect in %v (attempt %d)", d, next)
-	select {
-	case <-time.After(d):
-	case <-t.Done():
-		return
-	}
-	if !t.IsRunning() {
-		return
-	}
-	t.stats.Reconnects.Add(1)
-	t.connectWS(next)
 }
 
 func (t *TelemostTransport) writeWSMessage(messageType int, data []byte) error {

@@ -623,7 +623,9 @@ type cupsWS struct {
 	dataIDs  sync.Map
 	// framed: on the striped wire every message carries whole packets only
 	// (see pullLoop), so it is read on its own, without a stream buffer.
-	framed bool
+	framed         bool
+	compactCursors atomic.Bool
+	cursorReply    atomic.Bool
 
 	stats *channelStats
 }
@@ -982,11 +984,13 @@ var cupsNow = time.Now
 func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	var hdr [2]byte
 	var next []byte // a pulled piece that did not fit the last message
-	buf := make([]byte, 0, w.config.MaxMessageData)
+	limit := w.config.MaxMessageData
+	buf := make([]byte, 0, limit)
+	var nextProbe, probeUntil time.Time
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
 	add := func(p []byte) bool {
-		if len(buf)+2+len(p) > w.config.MaxMessageData {
+		if len(buf)+2+len(p) > limit {
 			return false
 		}
 		binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
@@ -1002,6 +1006,9 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				return
 			}
 			continue
+		}
+		if probeUntil.IsZero() {
+			probeUntil = time.Now().Add(2 * time.Second)
 		}
 		// Ack gate: wait while this room already has its window of RPCs
 		// unanswered, so a slow room (or uplink) holds the data in the
@@ -1024,6 +1031,23 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			if !sleepCtx(w.ctx, d) {
 				return
 			}
+		}
+		if w.cursorReply.Swap(false) {
+			_ = w.sendCursorProbe(cursorProbeReply)
+		} else if !w.compactCursors.Load() && !time.Now().Before(nextProbe) {
+			_ = w.sendCursorProbe(cursorProbeOffer)
+			nextProbe = time.Now().Add(time.Second)
+		}
+		compact := w.compactCursors.Load()
+		if !compact && time.Now().Before(probeUntil) {
+			if !sleepCtx(w.ctx, 25*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		limit = w.config.MaxMessageData
+		if compact {
+			limit = stripeMessageBytes(limit)
 		}
 		buf = buf[:0]
 		if next != nil && add(next) {
@@ -1061,7 +1085,7 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		id := w.nextID()
 		w.dataIDs.Store(id, struct{}{})
 		w.inflight.Add(1)
-		if err := w.sendChunkID(buf, id); err != nil {
+		if err := w.sendCursorChunk(buf, id, compact); err != nil {
 			w.dataIDs.Delete(id)
 			w.inflight.Add(-1)
 			w.stats.dropped.Add(1)
@@ -1125,15 +1149,37 @@ func (w *cupsWS) sendChunk(chunk []byte) error {
 // sendChunkID is sendChunk with the command id chosen by the caller, so the
 // striped puller can track the id it just put in flight.
 func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
+	return w.sendCursorChunk(chunk, id, false)
+}
+
+func (w *cupsWS) sendCursorChunk(chunk []byte, id int64, compact bool) error {
 	payload := make([]byte, 2+len(chunk))
 	binary.BigEndian.PutUint16(payload[:2], uint16(len(chunk)))
 	copy(payload[2:], chunk)
+	width := bytesPerNumber
+	if compact {
+		width = stripedBytesPerNumber
+	}
+	return w.writeCursors(cursorsFromBytesWidth(payload, width), id)
+}
 
+// A probe has zero chunk length, so legacy peers ignore it after removing
+// the padding. Its second coordinate distinguishes an offer from a reply.
+const (
+	cursorProbeOffer = 1
+	cursorProbeReply = 2
+)
+
+func (w *cupsWS) sendCursorProbe(kind uint16) error {
+	return w.writeCursors(cursorsFromBytesWidth([]byte{0, 0, byte(kind >> 8), byte(kind)}, stripedBytesPerNumber), w.nextID())
+}
+
+func (w *cupsWS) writeCursors(cursors []map[string]interface{}, id int64) error {
 	msg := map[string]interface{}{
 		"rpc": map[string]interface{}{
 			"method": "shared_editor_change_cursors",
 			"data": map[string]interface{}{
-				"cursors": cursorsFromBytes(payload),
+				"cursors": cursors,
 				"ranges":  []interface{}{},
 				"room":    w.auth().roomUUID,
 				"user":    w.auth().userUUID,
@@ -1144,10 +1190,13 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 	return w.writeJSON(msg)
 }
 
-// bytesPerNumber is how many bytes ride in one row/column integer. cups.online
-// keeps a cursor integer exact up to 2^53-1; 6 bytes (48 bits) stays well
-// inside that and is byte-aligned.
-const bytesPerNumber = 6
+const (
+	bytesPerNumber = 6 // Original format, also used by existing PHP exits.
+	// Live relays can round wide coordinates. Keep the new wire to two data
+	// bytes per coordinate, with the next bit marking the encoding.
+	stripedBytesPerNumber = 2
+	stripedCursorMarker   = 1 << (8 * stripedBytesPerNumber)
+)
 
 // cursorsFromBytes packs a blob into {row, column} integer pairs. The data
 // rides in the numbers because cups.online rejects a non-numeric column but
@@ -1155,12 +1204,20 @@ const bytesPerNumber = 6
 // zero, which the length-prefixed framing on the far side reads as "no more
 // packets" and stops.
 func cursorsFromBytes(blob []byte) []map[string]interface{} {
-	nums := packNumbers(blob)
+	return cursorsFromBytesWidth(blob, bytesPerNumber)
+}
+
+func cursorsFromBytesWidth(blob []byte, width int) []map[string]interface{} {
+	nums := packNumbersWidth(blob, width)
+	marker := uint64(0)
+	if width == stripedBytesPerNumber {
+		marker = stripedCursorMarker
+	}
 	cursors := make([]map[string]interface{}, 0, (len(nums)+1)/2)
 	for i := 0; i < len(nums); i += 2 {
-		c := map[string]interface{}{"row": nums[i], "column": uint64(0)}
+		c := map[string]interface{}{"row": marker | nums[i], "column": marker}
 		if i+1 < len(nums) {
-			c["column"] = nums[i+1]
+			c["column"] = marker | nums[i+1]
 		}
 		cursors = append(cursors, c)
 	}
@@ -1170,13 +1227,17 @@ func cursorsFromBytes(blob []byte) []map[string]interface{} {
 // packNumbers cuts a blob into big-endian bytesPerNumber-byte integers, the
 // last one zero-padded.
 func packNumbers(blob []byte) []uint64 {
-	n := (len(blob) + bytesPerNumber - 1) / bytesPerNumber
+	return packNumbersWidth(blob, bytesPerNumber)
+}
+
+func packNumbersWidth(blob []byte, width int) []uint64 {
+	n := (len(blob) + width - 1) / width
 	out := make([]uint64, n)
 	for i := range out {
 		var v uint64
-		for j := 0; j < bytesPerNumber; j++ {
+		for j := 0; j < width; j++ {
 			v <<= 8
-			if idx := i*bytesPerNumber + j; idx < len(blob) {
+			if idx := i*width + j; idx < len(blob) {
 				v |= uint64(blob[idx])
 			}
 		}
@@ -1187,14 +1248,18 @@ func packNumbers(blob []byte) []uint64 {
 
 // bytesFromNumbers reverses packNumbers.
 func bytesFromNumbers(nums []uint64) []byte {
-	out := make([]byte, 0, len(nums)*bytesPerNumber)
+	return bytesFromNumbersWidth(nums, bytesPerNumber)
+}
+
+func bytesFromNumbersWidth(nums []uint64, width int) []byte {
+	out := make([]byte, 0, len(nums)*width)
 	for _, v := range nums {
 		var b [bytesPerNumber]byte
-		for j := bytesPerNumber - 1; j >= 0; j-- {
+		for j := width - 1; j >= 0; j-- {
 			b[j] = byte(v)
 			v >>= 8
 		}
-		out = append(out, b[:]...)
+		out = append(out, b[:width]...)
 	}
 	return out
 }
@@ -1287,13 +1352,37 @@ func (w *cupsWS) handleReply(raw []byte) {
 		col, _ := asCursorInt(m["column"])
 		nums = append(nums, row, col)
 	}
-	decoded := bytesFromNumbers(nums)
+	width := bytesPerNumber
+	// The first coordinate begins with the nonzero chunk length. In the
+	// original six-byte format it is therefore at least 1<<32.
+	if w.framed && nums[0] >= stripedCursorMarker && nums[0] < 2*stripedCursorMarker {
+		width = stripedBytesPerNumber
+		for i, v := range nums {
+			if v < stripedCursorMarker || v >= 2*stripedCursorMarker {
+				return
+			}
+			nums[i] = v - stripedCursorMarker
+		}
+	}
+	decoded := bytesFromNumbersWidth(nums, width)
 	// Strip the padding: the first two bytes are how many real bytes follow.
 	if len(decoded) < 2 {
 		return
 	}
 	dataLen := int(binary.BigEndian.Uint16(decoded[:2]))
 	if 2+dataLen > len(decoded) {
+		return
+	}
+	if dataLen == 0 {
+		if width == stripedBytesPerNumber && len(decoded) == 4 {
+			switch binary.BigEndian.Uint16(decoded[2:]) {
+			case cursorProbeOffer:
+				w.cursorReply.Store(true)
+				w.compactCursors.Store(true)
+			case cursorProbeReply:
+				w.compactCursors.Store(true)
+			}
+		}
 		return
 	}
 	chunk := decoded[2 : 2+dataLen]

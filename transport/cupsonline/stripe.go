@@ -13,13 +13,8 @@ import (
 // a dropped socket lost, so the tunnel sees one ordered link instead of
 // frames that overtake each other between rooms.
 
-// stripePieceBytes is sized so a few whole pieces fill a cups message
-// (MaxMessageData, now 12288) with room to spare, less the piece's length
-// prefix and the stripe's header and flag. Pieces this size let ~6 of them
-// ride one message; a short one (the tail of a frame, an ack) leaves room
-// for others. Pieces as big as a whole message left the average message half
-// empty - the next piece never fitted beside a tail - and the server takes a
-// room's messages at a rate, not its bytes.
+// Twice this piece size fits in a default striped cursor update after
+// accounting for length prefixes and stripe headers.
 const stripePieceBytes = 8192/4 - 2 - 10
 
 // stripeOptions: a cups room loses nothing while its socket is up, so no
@@ -52,13 +47,19 @@ func (t *CupsonlineTransport) startStripe() error {
 		lanes[i] = l
 	}
 	st := transport.NewStripedTransport(lanes)
-	st.SetOptions(stripeOptions)
+	opts := stripeOptions
+	opts.PieceBytes = min(opts.PieceBytes, stripeMessageBytes(t.config.MaxMessageData)-2-10)
+	st.SetOptions(opts)
 	st.Receive(t.CallReceive)
 	if err := st.Start(); err != nil {
 		return err
 	}
 	t.stripe.Store(st)
 	return nil
+}
+
+func stripeMessageBytes(maxMessageData int) int {
+	return maxMessageData * stripedBytesPerNumber / bytesPerNumber
 }
 
 // cupsLane is one room as a stripe lane. The room's connection is run by the

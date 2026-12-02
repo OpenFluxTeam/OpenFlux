@@ -119,6 +119,20 @@ func TestStripedFramesArriveInOrderBothWays(t *testing.T) {
 	}
 }
 
+func TestStripedFramesSurviveRelayCoordinateRounding(t *testing.T) {
+	f := newFakeCups(t)
+	f.locked(func() { f.roundWideCoordinates = true })
+	exit, client := startStripedPair(t, fastConfig())
+	for _, path := range [][2]*peer{{client, exit}, {exit, client}} {
+		for i := 0; i < 3; i++ {
+			if err := path[0].Send(seqFrame(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		expectInOrder(t, path[1], 3, 5*time.Second)
+	}
+}
+
 func expectInOrderCounting(t *testing.T, p *peer, n int, within time.Duration, got *atomic.Int64) {
 	if raceEnabled {
 		within *= 4 // a runner under -race is 5-10x slower

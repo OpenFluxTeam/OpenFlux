@@ -39,9 +39,10 @@ type fakeCups struct {
 	// pack sends a ping and the push in one frame, one per line.
 	pack bool
 	// stall makes page loads hang until it's closed, like a dead network.
-	stall      chan struct{}
-	created    int
-	maxCursors int
+	stall                chan struct{}
+	created              int
+	maxCursors           int
+	roundWideCoordinates bool
 	// dropEvery > 0 swallows every dropEvery-th cursor update instead of
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
@@ -232,8 +233,9 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 		case cmd.RPC != nil:
 			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
-				// Model the real server: a non-numeric row/column is rejected,
-				// anything else is relayed verbatim and in order.
+				f.mu.Lock()
+				roundCoordinates := f.roundWideCoordinates
+				f.mu.Unlock()
 				cursors := make([]any, len(d.Cursors))
 				for i, cur := range d.Cursors {
 					row, errR := cur.Row.Int64()
@@ -242,6 +244,9 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 						c.send(fmt.Sprintf(`{"id":%d,"error":{"code":400,"message":"column must be a number"}}`, cmd.ID))
 						cursors = nil
 						break
+					}
+					if roundCoordinates {
+						row, col = int64(float32(row)), int64(float32(col))
 					}
 					cursors[i] = map[string]any{"row": row, "column": col}
 				}
