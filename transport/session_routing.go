@@ -74,7 +74,7 @@ type SessionMetrics struct {
 	Links       []LinkMetrics
 }
 
-// SetLinkType records the declared registry type ("direct", "fluxfast", "yandex", ...) for name.
+// SetLinkType records the declared registry type ("direct", "yandex", "mailru", ...) for name.
 func (s *Session) SetLinkType(name, typ string) {
 	if typ == "" {
 		return
@@ -92,14 +92,12 @@ func inferLinkType(name string, raw Transport) string {
 		base = name[:i]
 	}
 	switch base {
-	case "direct", "fluxfast", "yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "oneme", "script":
+	case "direct", "yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "oneme", "script":
 		return base
 	}
 	switch raw.(type) {
 	case *DirectTransport:
 		return "direct"
-	case *FluxFastTransport:
-		return "fluxfast"
 	}
 	return base
 }

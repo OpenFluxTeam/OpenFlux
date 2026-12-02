@@ -352,7 +352,6 @@ func TestKDFContextsRule(t *testing.T) {
 			{Type: "avito", URL: "rooms", Priority: 70}, {Type: "mailru", URL: "https://m", Priority: 60}}, "https://m"},
 		{"avito rooms alone", "", ContextPlaceholder, []ContextSource{{Type: "avito", URL: "rooms", Priority: 70}}, ContextPlaceholder},
 		{"classic avito rooms as --url", "", "rooms", []ContextSource{{Type: "avito", URL: "rooms"}}, ContextPlaceholder},
-		{"fluxfast address", "", ContextPlaceholder, []ContextSource{{Type: "fluxfast", URL: "1.2.3.4:9443"}}, ContextPlaceholder},
 	}
 	for _, c := range cases {
 		got, alts := KDFContexts(c.explicit, c.url, c.specs)
