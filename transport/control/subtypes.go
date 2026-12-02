@@ -43,6 +43,10 @@ const (
 	SubtypeLinkPing Subtype = 0x20
 	SubtypeLinkPong Subtype = 0x21
 
+	// Active per-carrier bandwidth probe and peer measurement report.
+	SubtypeSpeedProbe  Subtype = 0x22
+	SubtypeSpeedResult Subtype = 0x23
+
 	// 0x30 and 0x31 were the Session bonding offer and ack (node-v1.3.0 to
 	// node-v1.5.x); bonding is gone, peers that still send them are ignored.
 	// Do not reuse them.

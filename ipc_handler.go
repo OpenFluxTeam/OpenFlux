@@ -66,8 +66,53 @@ func (h *coreIPCHandler) OnConnect()    { utils.Debugf("[IPC] app connected") }
 func (h *coreIPCHandler) OnDisconnect() { utils.Debugf("[IPC] app disconnected") }
 
 func (h *coreIPCHandler) OnCommand(p *ipc.CommandPayload) {
+	if p == nil {
+		return
+	}
 	utils.Debugf("[IPC] command action=%q params=%v", p.Action, p.Params)
-	// No dynamic commands yet. Reserved for start/stop/restart from the UI.
+	if h.manager == nil {
+		return
+	}
+	sess := h.manager.Session()
+	if sess == nil {
+		return
+	}
+	strParam := func(k string) string {
+		if p.Params == nil {
+			return ""
+		}
+		v, _ := p.Params[k].(string)
+		return v
+	}
+	switch p.Action {
+	case "set_routing_mode":
+		modeStr := strParam("mode")
+		selected := strParam("selected")
+		mode, err := transport.ParseRoutingMode(modeStr)
+		if err != nil {
+			utils.Debugf("[IPC] set_routing_mode: %v", err)
+			return
+		}
+		if err := sess.SetRoutingMode(mode, selected); err != nil {
+			utils.Debugf("[IPC] set_routing_mode(%s, %q): %v", mode, selected, err)
+		}
+	case "ping_all":
+		go sess.PingAll()
+	case "ping":
+		name := strParam("name")
+		if name == "" {
+			go sess.PingAll()
+		} else {
+			go func() { _ = sess.PingTransport(name) }()
+		}
+	case "speed_test":
+		name := strParam("name")
+		go func() {
+			if err := sess.SpeedTestTransport(name); err != nil {
+				utils.Debugf("[IPC] speed_test(%q): %v", name, err)
+			}
+		}()
+	}
 }
 
 func (h *coreIPCHandler) OnCookies(p *ipc.CookiesOfferPayload) {

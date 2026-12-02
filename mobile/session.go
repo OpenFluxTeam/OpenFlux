@@ -82,6 +82,17 @@ func contextSources(specs []sessionSpec) []transport.ContextSource {
 	return out
 }
 
+func parseSessionRouting(specsJSON string) (routingMode, selected string) {
+	var env struct {
+		RoutingMode       string `json:"routing_mode"`
+		SelectedTransport string `json:"selected_transport"`
+	}
+	if json.Unmarshal([]byte(specsJSON), &env) == nil {
+		return env.RoutingMode, env.SelectedTransport
+	}
+	return "", ""
+}
+
 // buildSession mirrors the CLI client's --negotiate / --transports path, so
 // the phone talks to an exit started with the same transports and --url.
 // specsJSON is what parseSessionSpecs reads. exit builds the exit node's
@@ -98,6 +109,7 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 	if err != nil {
 		return nil, nil, err
 	}
+	routingModeStr, selectedTransport := parseSessionRouting(specsJSON)
 	if utils.SecretChars(secret) < utils.MinSecretChars {
 		return nil, nil, fmt.Errorf("для режима Session нужен ключ шифрования не короче %d символов", utils.MinSecretChars)
 	}
@@ -156,6 +168,7 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 		if err := sess.AddTransport(spec.Name, raw, secret, context, spec.Priority); err != nil {
 			return nil, nil, err
 		}
+		sess.SetLinkType(spec.Name, spec.Type)
 		provider, _ := raw.(manager.CookieProvider)
 		if err := m.Add(spec.Name, spec.Type, raw, spec.Priority, provider); err != nil {
 			return nil, nil, err
@@ -174,6 +187,13 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 		appendLog(fmt.Sprintf("[ANDROID] Session: транспорт %s (%s), приоритет %d", spec.Name, spec.Type, spec.Priority))
 	}
 	sess.SetControlHandler(m.DispatchControl)
+	if routingModeStr != "" || selectedTransport != "" {
+		if rm, err := transport.ParseRoutingMode(routingModeStr); err == nil {
+			if err := sess.SetRoutingMode(rm, selectedTransport); err != nil {
+				appendLog(fmt.Sprintf("[ANDROID] Session: режим выбора %s: %v", routingModeStr, err))
+			}
+		}
+	}
 	setSessionRoute(sess, types)
 	applyInitialCookies(m, specs)
 	if exit {

@@ -35,8 +35,12 @@ func NewOneMeTransport(isExit bool, maxToken string, maxUid int64, config transp
 func (t *OneMeTransport) Start() error {
 	utils.Debugf("creating max client ...")
 	t.oneMeClient = *NewMaxClient()
-	t.oneMeClient.Connect()
-	t.oneMeClient.LoginByToken(t.token)
+	if err := t.oneMeClient.Connect(); err != nil {
+		return err
+	}
+	if err := t.oneMeClient.LoginByToken(t.token); err != nil {
+		return err
+	}
 
 	if t.exit {
 		utils.Debugf("configured ch for exit node")

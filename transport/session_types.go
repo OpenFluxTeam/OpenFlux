@@ -53,7 +53,7 @@ func (s *Session) CarrierMTU() int {
 	if len(live) == 0 {
 		return DefaultCarrierMTU
 	}
-	group := topLinks(live)
+	group := s.activeLinksLocked(live)
 	mtu := s.params.MaxPacketSize
 	floor := 1280
 	for _, l := range group {
@@ -118,7 +118,7 @@ func (s *Session) OnReliableStream() bool {
 	if len(live) == 0 {
 		return false
 	}
-	for _, l := range topLinks(live) {
+	for _, l := range s.activeLinksLocked(live) {
 		if c, ok := l.raw.(CheapBytesCarrier); !ok || !c.CheapBytes() {
 			return false
 		}

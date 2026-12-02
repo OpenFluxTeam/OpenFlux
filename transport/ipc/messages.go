@@ -62,6 +62,23 @@ type CookiesOfferPayload struct {
 	Remote bool `json:"remote,omitempty"`
 }
 
+type TransportStatusInfo struct {
+	Name         string `json:"name"`
+	Type         string `json:"type,omitempty"`
+	Connected    bool   `json:"connected"`
+	Heard        bool   `json:"heard"`
+	Active       bool   `json:"active"`
+	PingMs       int64  `json:"ping_ms"`
+	RxBps        uint64 `json:"rx_bps"`
+	TxBps        uint64 `json:"tx_bps"`
+	BytesIn      uint64 `json:"bytes_in"`
+	BytesOut     uint64 `json:"bytes_out"`
+	ProbeUpBps   uint64 `json:"probe_up_bps,omitempty"`
+	ProbeDownBps uint64 `json:"probe_down_bps,omitempty"`
+	Probing      bool   `json:"probing,omitempty"`
+	Priority     int    `json:"priority"`
+}
+
 type StatusPayload struct {
 	Running   bool   `json:"running"`
 	Connected bool   `json:"connected"`
@@ -72,8 +89,14 @@ type StatusPayload struct {
 	// reaches the peer). Sessions only.
 	Active string `json:"active,omitempty"`
 	// ActiveAll names every carrier data is spread over: several when they
-	// share the highest priority. Active is the first. Sessions only.
+	// share the highest priority or Aggregate mode is enabled. Active is the first.
 	ActiveAll []string `json:"active_all,omitempty"`
+	// RoutingMode is the active selection policy ("priority", "manual", "aggregate", "balancer").
+	RoutingMode string `json:"routing_mode,omitempty"`
+	// Selected names the pinned carrier in "manual" mode (or current best in "balancer").
+	Selected string `json:"selected,omitempty"`
+	// Transports reports per-carrier connectivity, ping and throughput telemetry.
+	Transports []TransportStatusInfo `json:"transports,omitempty"`
 }
 
 type CommandPayload struct {

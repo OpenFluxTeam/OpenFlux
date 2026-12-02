@@ -493,3 +493,93 @@ var Transport = {
 		t.Fatal("the script never opened")
 	}
 }
+
+func TestRoutingCommandsAndTelemetryOverIPC(t *testing.T) {
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities:  control.CapabilityIPv4 | control.CapabilityTCP | control.CapabilityUDP,
+		MaxPacketSize: 1500,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Stop()
+
+	raw1 := &e2eTransport{connected: true}
+	raw2 := &e2eTransport{connected: true}
+	if err := sess.AddTransport("direct", raw1, "test-secret-long-enough", "test-ctx", 100); err != nil {
+		t.Fatal(err)
+	}
+	sess.SetLinkType("direct", "direct")
+	if err := sess.AddTransport("yandex", raw2, "test-secret-long-enough", "test-ctx", 50); err != nil {
+		t.Fatal(err)
+	}
+	sess.SetLinkType("yandex", "yandex")
+
+	m := manager.New(sess, nil, "test-secret-long-enough", "test-ctx")
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "oflx.sock")
+	srv := ipc.NewServer(sock, &coreIPCHandler{manager: m})
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli, err := ipc.Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	gotStatus := make(chan ipc.StatusPayload, 4)
+	cli.SetHandler(func(typ ipc.MsgType, payload []byte) {
+		if typ != ipc.MsgStatus {
+			return
+		}
+		var st ipc.StatusPayload
+		if err := ipc.DecodeJSON(payload, &st); err == nil {
+			select {
+			case gotStatus <- st:
+			default:
+			}
+		}
+	})
+
+	if err := cli.SendCommand(&ipc.CommandPayload{
+		Action: "set_routing_mode",
+		Params: map[string]interface{}{"mode": "manual", "selected": "yandex"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mode, sel := sess.RoutingMode()
+		if mode == transport.RoutingManual && sel == "yandex" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mode, sel := sess.RoutingMode(); mode != transport.RoutingManual || sel != "yandex" {
+		t.Fatalf("RoutingMode = (%s, %q), want (manual, yandex)", mode, sel)
+	}
+
+	sm := sess.TransportMetrics()
+	_ = srv.SendStatus(&ipc.StatusPayload{
+		Running:     true,
+		Connected:   false,
+		RoutingMode: string(sm.RoutingMode),
+		Selected:    sm.Selected,
+		Transports: []ipc.TransportStatusInfo{
+			{Name: sm.Links[0].Name, Type: sm.Links[0].Type, PingMs: sm.Links[0].PingMs, Priority: sm.Links[0].Priority},
+			{Name: sm.Links[1].Name, Type: sm.Links[1].Type, PingMs: sm.Links[1].PingMs, Priority: sm.Links[1].Priority},
+		},
+	})
+	select {
+	case st := <-gotStatus:
+		if st.RoutingMode != "manual" || st.Selected != "yandex" || len(st.Transports) != 2 {
+			t.Fatalf("unexpected status payload: %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StatusPayload")
+	}
+}

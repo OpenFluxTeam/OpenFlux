@@ -99,6 +99,7 @@ func registerBootstrapTransports(m *manager.Manager, specs []transportSpec, base
 		if err := m.Session().AddTransport(spec.Name, raw, secret, ctx, spec.Priority); err != nil {
 			return fmt.Errorf("session add %s: %w", spec.Name, err)
 		}
+		m.Session().SetLinkType(spec.Name, spec.Type)
 		// Manager-side: keep the raw pointer and its cookie provider.
 		if err := m.Add(spec.Name, spec.Type, raw, spec.Priority, provider); err != nil {
 			return fmt.Errorf("manager add %s: %w", spec.Name, err)

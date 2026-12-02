@@ -328,6 +328,8 @@ func main() {
 	ipcSocketPath := flag.String("ipc-socket", "",
 		"Path to the Unix domain socket used by the mobile app to talk to the core. "+
 			"Empty = no IPC server.")
+	routingModeFlag := flag.String("routing-mode", "", "Session routing mode: priority | manual | aggregate | balancer")
+	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
 	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
 	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
 	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
@@ -538,6 +540,8 @@ DEPRECATED (removed in v2)
 		applyConfString(conf.Interface, "SessionContext", "session-context", sessionContextFlag, setFlags)
 		applyConfString(conf.Interface, "CookieStore", "cookie-store", cookieStorePath, setFlags)
 		applyConfString(conf.Interface, "IPCSocket", "ipc-socket", ipcSocketPath, setFlags)
+		applyConfString(conf.Interface, "RoutingMode", "routing-mode", routingModeFlag, setFlags)
+		applyConfString(conf.Interface, "SelectedTransport", "selected-transport", selectedTransportFlag, setFlags)
 		applyConfString(conf.Interface, "URL", "url", &globalDocUrl, setFlags)
 		if v, ok := confValue(conf.Interface, "Debug"); ok && !setFlags["debug"] {
 			if b, err := strconv.Atoi(v); err == nil {
@@ -1037,6 +1041,15 @@ DEPRECATED (removed in v2)
 		if err := registerBootstrapTransports(managerInst, specs, config, secret, sessionContext, rooms); err != nil {
 			log.Fatalf("bootstrap transports: %v", err)
 		}
+		if *routingModeFlag != "" || *selectedTransportFlag != "" {
+			rm, err := transport.ParseRoutingMode(*routingModeFlag)
+			if err != nil {
+				log.Fatalf("--routing-mode: %v", err)
+			}
+			if err := sess.SetRoutingMode(rm, *selectedTransportFlag); err != nil {
+				log.Fatalf("routing mode: %v", err)
+			}
+		}
 
 		// Headless auto-update for .flux carriers (the app's ScriptUpdater has
 		// no equivalent on a CLI/exit node): keep them current and self-heal by
@@ -1205,10 +1218,10 @@ DEPRECATED (removed in v2)
 	if statusServer != nil {
 		if managerInst != nil {
 			utils.SafeGo("ipc-status", func() {
-				ipcStatusLoop(statusServer, managerInst, managerInst.Session().ActiveTransport, managerInst.Session().ActiveTransports)
+				ipcStatusLoop(statusServer, managerInst, managerInst.Session())
 			})
 		} else {
-			utils.SafeGo("ipc-status", func() { ipcStatusLoop(statusServer, trans, nil, nil) })
+			utils.SafeGo("ipc-status", func() { ipcStatusLoop(statusServer, trans, nil) })
 		}
 	}
 
@@ -1305,8 +1318,8 @@ type statusSource interface {
 }
 
 // ipcStatusLoop reports to the app every second: whether a carrier reaches
-// the peer, traffic totals, uptime and (Sessions) the active carrier.
-func ipcStatusLoop(srv *ipc.Server, src statusSource, active func() string, activeAll func() []string) {
+// the peer, traffic totals, uptime and (Sessions) the active carrier & per-transport metrics.
+func ipcStatusLoop(srv *ipc.Server, src statusSource, sess *transport.Session) {
 	started := time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -1319,11 +1332,34 @@ func ipcStatusLoop(srv *ipc.Server, src statusSource, active func() string, acti
 			BytesOut:  st.BytesSent,
 			UptimeMs:  time.Since(started).Milliseconds(),
 		}
-		if active != nil {
-			p.Active = active()
-		}
-		if activeAll != nil {
-			p.ActiveAll = activeAll()
+		if sess != nil {
+			p.Active = sess.ActiveTransport()
+			p.ActiveAll = sess.ActiveTransports()
+			m := sess.TransportMetrics()
+			p.RoutingMode = string(m.RoutingMode)
+			p.Selected = m.Selected
+			if len(m.Links) > 0 {
+				infos := make([]ipc.TransportStatusInfo, 0, len(m.Links))
+				for _, l := range m.Links {
+					infos = append(infos, ipc.TransportStatusInfo{
+						Name:         l.Name,
+						Type:         l.Type,
+						Connected:    l.Connected,
+						Heard:        l.Heard,
+						Active:       l.Active,
+						PingMs:       l.PingMs,
+						RxBps:        l.RxBps,
+						TxBps:        l.TxBps,
+						BytesIn:      l.BytesIn,
+						BytesOut:     l.BytesOut,
+						ProbeUpBps:   l.ProbeUpBps,
+						ProbeDownBps: l.ProbeDownBps,
+						Probing:      l.Probing,
+						Priority:     l.Priority,
+					})
+				}
+				p.Transports = infos
+			}
 		}
 		_ = srv.SendStatus(p)
 	}

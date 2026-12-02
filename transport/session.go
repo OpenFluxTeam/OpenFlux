@@ -47,6 +47,16 @@ type Session struct {
 	links map[string]*transportLink
 	order []string
 
+	// Transport routing mode & telemetry ("priority", "manual", "aggregate", "balancer").
+	routingMode  RoutingMode
+	selected     string
+	balancerBest string
+	nextPingID   atomic.Uint64
+	nextProbeID  atomic.Uint64
+	probeMu      sync.Mutex
+	rxProbes     map[uint64]*rxSpeedProbe
+	txProbes     map[uint64]chan speedProbeReport
+
 	dataCallback    func([]byte)
 	controlCallback ControlHandler
 
@@ -116,6 +126,7 @@ const (
 
 type transportLink struct {
 	name      string
+	linkType  string
 	mtu       int // the packet size the carrier declared (CarrierMTUer), 0 if it said nothing
 	raw       Transport
 	demux     *frameDemux
@@ -132,6 +143,22 @@ type transportLink struct {
 	started   bool
 	lastHeard time.Time
 	dead      bool
+
+	// Per-link ping, live throughput, and active speed-probe telemetry.
+	lastPingSent  time.Time
+	pendingPingID uint64
+	pingStart     time.Time
+	lastRTT       time.Duration
+	ewmaRTT       time.Duration
+	lastPong      time.Time
+	prevBytesIn   uint64
+	prevBytesOut  uint64
+	prevSampleAt  time.Time
+	rxBps         uint64
+	txBps         uint64
+	probeUpBps    uint64
+	probeDownBps  uint64
+	probing       bool
 }
 
 // SetClassic lets this Session also speak the classic layering: a client
@@ -205,6 +232,7 @@ func (s *Session) newLink(name string, raw Transport, secret, context string, pr
 	}
 	link := &transportLink{
 		name:      name,
+		linkType:  inferLinkType(name, raw),
 		mtu:       mtu,
 		raw:       raw,
 		demux:     d,
@@ -579,7 +607,7 @@ func (s *Session) startLink(link *transportLink) error {
 	// was passed) is probed at once: the pong marks it heard, instead of it
 	// waiting for the next keepalive tick.
 	if ready {
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
+		go func() { _ = s.sendPing(link) }()
 	}
 	return nil
 }
@@ -728,16 +756,22 @@ func (s *Session) keepaliveLoop() {
 		}
 		var quiet []*transportLink
 		if s.ready {
+			allProbe := s.routingMode == RoutingBalancer || s.routingMode == RoutingAggregate
 			for _, name := range s.order {
 				l := s.links[name]
-				if l.started && !l.dead && time.Since(l.lastHeard) >= s.keepaliveInterval {
+				if !l.started || l.dead {
+					continue
+				}
+				needsRTT := (allProbe || (s.routingMode == RoutingManual && s.selected == name)) &&
+					((l.ewmaRTT == 0 && time.Since(l.lastPingSent) >= 2*time.Second) || time.Since(l.lastPong) >= s.keepaliveInterval)
+				if time.Since(l.lastHeard) >= s.keepaliveInterval || needsRTT {
 					quiet = append(quiet, l)
 				}
 			}
 		}
 		s.mu.Unlock()
 		for _, l := range quiet {
-			if err := s.sendControlVia(l, control.SubtypeLinkPing, nil); err != nil {
+			if err := s.sendPing(l); err != nil {
 				utils.Debugf("[SESSION] LinkPing via %q: %v", l.name, err)
 			} else {
 				utils.Debugf("[SESSION] LinkPing -> %q", l.name)
@@ -951,15 +985,15 @@ func (s *Session) ActiveTransport() string {
 	if !s.ready || s.stopped {
 		return ""
 	}
-	if links := s.liveLinksLocked(); len(links) > 0 {
-		return links[0].name
+	if active := s.activeLinksLocked(s.liveLinksLocked()); len(active) > 0 {
+		return active[0].name
 	}
 	return ""
 }
 
-// ActiveTransports names every carrier data goes through now: the
-// highest-priority live ones, which Send spreads flows over. ActiveTransport
-// is the first of them. Empty before the handshake or after Stop.
+// ActiveTransports names every carrier data goes through now according to the
+// session's RoutingMode. ActiveTransport is the first of them. Empty before
+// the handshake or after Stop.
 func (s *Session) ActiveTransports() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -967,7 +1001,7 @@ func (s *Session) ActiveTransports() []string {
 		return nil
 	}
 	var names []string
-	for _, l := range topLinks(s.liveLinksLocked()) {
+	for _, l := range s.activeLinksLocked(s.liveLinksLocked()) {
 		names = append(names, l.name)
 	}
 	return names
@@ -1118,10 +1152,16 @@ func (s *Session) send(p []byte, raw []byte) error {
 		Data:  &control.DataTail{Sequence: seq},
 	}
 	links := s.liveLinksLocked()
+	active := s.activeLinksLocked(links)
+	mode := s.routingMode
 	big := len(p) > DefaultCarrierMTU && s.hasBigLinkLocked()
+	var chosen *transportLink
+	if len(active) > 0 {
+		chosen = chooseLinkLocked(active, mode, extractFlowKeyBytes(p))
+	}
 	s.mu.Unlock()
 
-	if len(links) == 0 {
+	if chosen == nil {
 		return errors.New("session: no live transport")
 	}
 
@@ -1138,10 +1178,6 @@ func (s *Session) send(p []byte, raw []byte) error {
 		return err
 	}
 
-	top := topLinks(links)
-	key := extractFlowKeyBytes(p)
-	idx := int(flowHashBytes(key) % uint64(len(top)))
-	chosen := top[idx]
 	if big {
 		if err := fitLink(chosen, len(p)); err != nil {
 			return err
@@ -1197,6 +1233,17 @@ func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
 }
 
 func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, payload []byte) error {
+	return s.sendControl(link, subtype, payload, false)
+}
+
+// sendControlBulkVia sends a control frame over the backpressured data queue
+// (used by active speed probes so bursts pace at the carrier's true rate
+// instead of overflowing the 64-slot non-blocking control queue).
+func (s *Session) sendControlBulkVia(link *transportLink, subtype control.Subtype, payload []byte) error {
+	return s.sendControl(link, subtype, payload, true)
+}
+
+func (s *Session) sendControl(link *transportLink, subtype control.Subtype, payload []byte, bulk bool) error {
 	if subtype == 0 {
 		return errors.New("session: empty control subtype")
 	}
@@ -1233,6 +1280,9 @@ func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, p
 		n, link.name, subtype, len(payload), len(raw))
 	if utils.IsVerbose() && utils.Sensitive() {
 		utils.Debugf("[SESSION] control hexdump:\n%s", hex.Dump(raw))
+	}
+	if bulk {
+		return link.batched.Send(raw)
 	}
 	// Control frames are periodic or answered; they must never hold the keepalive loop or the receive path.
 	return link.batched.TrySend(raw)
@@ -1447,12 +1497,10 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 
 	s.cntHelloAccept.Add(1)
 	if echo && !wasReady && !s.exit {
-		// Ask for the first pong at once instead of waiting for the
-		// keepalive tick: keepalive support is confirmed within a round
-		// trip, so a node restart that lands in the session's first
-		// seconds finds the client's reset armed - not a client that has
-		// no way to learn the exit is gone.
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
+		// Ask for the first pong on all started links at once instead of
+		// waiting for the keepalive tick: keepalive support and initial RTT
+		// are measured within one round trip.
+		go s.PingAll()
 	}
 	if echo && !wasReady && !s.exit && (s.classicSeen || !s.classicSince.IsZero()) {
 		utils.Infof("[SESSION] the exit answered the Session handshake on %q: switching from classic to the Session", link.name)
@@ -1631,12 +1679,30 @@ func (s *Session) receiveControl(link *transportLink, p []byte, env *control.Env
 		if noPong {
 			return
 		}
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPong, nil) }()
+		var echo []byte
+		if len(p) > control.EnvelopeSize {
+			rawEcho := p[control.EnvelopeSize:]
+			if len(rawEcho) > 64 {
+				rawEcho = rawEcho[:64]
+			}
+			echo = append([]byte(nil), rawEcho...)
+		}
+		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPong, echo) }()
 		return
 	case control.SubtypeLinkPong:
-		s.peerKeepalive = true
+		s.recordPongLocked(link, p[control.EnvelopeSize:])
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] LinkPong from %q: peer keepalive enabled", link.name)
+		return
+	case control.SubtypeSpeedProbe:
+		payload := append([]byte(nil), p[control.EnvelopeSize:]...)
+		s.mu.Unlock()
+		s.handleSpeedProbe(link, payload)
+		return
+	case control.SubtypeSpeedResult:
+		payload := append([]byte(nil), p[control.EnvelopeSize:]...)
+		s.mu.Unlock()
+		s.handleSpeedResult(link, payload)
 		return
 	}
 	sub := env.Control.Subtype
