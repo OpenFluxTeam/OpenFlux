@@ -439,7 +439,7 @@ const (
 	speedFlagWantEcho  = byte(1 << 1)
 	speedFlagEcho      = byte(1 << 2)
 	speedProbeMaxDur   = 2 * time.Second
-	speedProbeWaitMax  = 10 * time.Second
+	speedProbeWaitMax  = 25 * time.Second
 )
 
 type rxSpeedProbe struct {
@@ -562,6 +562,9 @@ func probeSizing(l *transportLink) (chunkSize int, totalBytes int) {
 	if l.batched != nil && l.batched.maxBatchBytes <= 4096 {
 		return 1024, 64 * 1024
 	}
+	if l.ewmaRTT >= 60*time.Millisecond {
+		return 1200, 64 * 1024
+	}
 	return 4096, 256 * 1024
 }
 
@@ -610,6 +613,18 @@ func (s *Session) sendSpeedBurst(link *transportLink, probeID uint64, extraFlags
 			break
 		}
 	}
+	// Send one redundant empty FIN marker after a brief pause in case a lossy
+	// WAN relay drops the tail chunk before the peer finalizes the probe.
+	select {
+	case <-s.done:
+		return errors.New("session stopped")
+	case <-time.After(100 * time.Millisecond):
+	}
+	fin := make([]byte, speedProbeHdrSize)
+	fin[0] = (extraFlags & (speedFlagWantEcho | speedFlagEcho)) | speedFlagFinal
+	binary.BigEndian.PutUint64(fin[1:9], probeID)
+	binary.BigEndian.PutUint32(fin[9:13], seq)
+	_ = s.sendControlVia(link, control.SubtypeSpeedProbe, fin)
 	return nil
 }
 
@@ -628,6 +643,10 @@ func (s *Session) handleSpeedProbe(link *transportLink, payload []byte) {
 	}
 	st, ok := s.rxProbes[probeID]
 	if !ok {
+		if flags&speedFlagFinal != 0 && dataLen == 0 {
+			s.probeMu.Unlock()
+			return
+		}
 		st = &rxSpeedProbe{linkName: link.name, startedAt: now}
 		s.rxProbes[probeID] = st
 	}
