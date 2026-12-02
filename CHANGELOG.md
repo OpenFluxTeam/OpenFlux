@@ -3,6 +3,24 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.18.0] - 2026-12-02 (OpenFluxTeam/OpenFlux)
+
+### Added
+
+- **Session transport routing modes, RTT ping, live speed & active speed test.** Core IPC and session multiplexer now support `manual`, `aggregate`, and `balancer` modes, per-transport ping, live throughput telemetry, and active `speed_test` probes sized for WAN relays.
+- **Merged upstream & community PRs** (Yandex/Mail.ru batch/cursor limits, exit SOCKS5 UDP relay with credentials/IPv6/fail-closed kill-switch, exit idle sleep, carrier MTU/batch hints, Telemost session cookie auth, iOS low-memory scrypt and node-wizard exports, phpbox Avito ShareDB exit).
+
+### Removed
+
+- **FluxFast transport removed completely** across core, session, CLI, and mobile packages.
+
+### Fixed
+
+- **cups.online striped relay noise immunity.** Cursor encoding now survives ±10,000 relay cursor jitter without frame corruption.
+- **Telemost SFU packet loss / `seqGaps`.** Media publisher now emits 25 FPS VP8 inter-frames with multi-packet framing and rejoins on signaling rejection.
+- **Yandex Boards authentication & error handling.** Fixed auth redirect handling and structured JSON error reporting.
+- **oneme nil connection panic** and **WAN `SpeedTestTransport` probe sizing/timeouts**.
+
 ## [0.15.1] / node-v1.8.1 - 2026-10-22 (OpenFluxTeam/OpenFlux)
 
 node-install.sh installs **node-v1.8.1**. Both fixes are on the exit: update the nodes.
