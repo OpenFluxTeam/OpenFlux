@@ -207,32 +207,49 @@ func (t *BoardsTransport) IsConnected() bool {
 // 2) POST /api request-guest-token  → Set-Cookie token_<hash>=<JWT>
 // 3) POST /api get-whiteboard-info  → dashboard/current_slide/ws_host
 
+// boardsOrigin holds the scheme+host for HTTP requests; overridden in unit tests.
+var boardsOrigin = "https://" + boardsBase
+
 // errCaptchaRequired — sentinel error: сервер требует капчу.
 var errCaptchaRequired = fmt.Errorf("captcha required")
 
-// getAllowCaptcha делает GET и, если встречает редирект на showcaptchafast,
-// возвращает errCaptchaRequired.
+// getAllowCaptcha делает GET и следует за редиректами авторизации (до 10),
+// но при редиректе на showcaptcha/showcaptchafast сразу возвращает errCaptchaRequired.
 func (t *BoardsTransport) getAllowCaptcha(client *http.Client, u, hash string) error {
-	req, _ := http.NewRequest("GET", u, nil)
-	req.Header.Set("User-Agent", boardsUA)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Referer", "https://"+boardsBase+"/guest/?hash="+hash)
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		loc := resp.Header.Get("Location")
-		if strings.Contains(loc, "showcaptchafast") {
-			utils.Debugf("[BOARDS] redirect to captcha: %s", shortStr(loc, 100))
-			return errCaptchaRequired
+	currURL := u
+	for hop := 0; hop < 10; hop++ {
+		req, err := http.NewRequest("GET", currURL, nil)
+		if err != nil {
+			return err
 		}
+		req.Header.Set("User-Agent", boardsUA)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		req.Header.Set("Referer", boardsOrigin+"/guest/?hash="+hash)
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		loc := resp.Header.Get("Location")
+		code := resp.StatusCode
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		if code >= 300 && code < 400 && loc != "" {
+			if strings.Contains(loc, "showcaptcha") {
+				utils.Debugf("[BOARDS] redirect to captcha: %s", shortStr(loc, 100))
+				return errCaptchaRequired
+			}
+			nextURL, perr := req.URL.Parse(loc)
+			if perr != nil {
+				return perr
+			}
+			currURL = nextURL.String()
+			continue
+		}
+		return nil
 	}
-	io.Copy(io.Discard, resp.Body)
-	return nil
+	return fmt.Errorf("too many redirects")
 }
 
 func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
@@ -246,9 +263,9 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 		},
 	}
 
-	docURL := "https://" + boardsBase + "/whiteboard/?hash=" + hash
+	docURL := boardsOrigin + "/whiteboard/?hash=" + hash
 
-	// GET whiteboard — может вернуть 302 на showcaptchafast
+	// GET whiteboard — может вернуть 302 на showcaptchafast или auth/update
 	if err := t.getAllowCaptcha(client, docURL, hash); err != nil {
 		if err == errCaptchaRequired {
 			utils.Debugf("[BOARDS] captcha required, solving...")
@@ -267,28 +284,40 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 		}
 	}
 
-	if err := t.postAPI(client, hash, "request-guest-token",
-		map[string]string{"name": name, "hash": hash}); err != nil {
-		return boardsInfo{}, fmt.Errorf("request-guest-token: %w", err)
-	}
+	guestErr := t.postAPI(client, hash, "request-guest-token",
+		map[string]string{"name": name, "hash": hash})
 
-	u, _ := url.Parse("https://" + boardsBase)
-	var jwt string
+	u, _ := url.Parse(boardsOrigin)
+	var jwt, signedInToken string
 	for _, c := range jar.Cookies(u) {
-		if c.Name == "token_"+hash {
+		switch c.Name {
+		case "token_" + hash:
 			jwt = c.Value
+		case "token":
+			signedInToken = c.Value
 		}
 	}
+	if jwt == "" && signedInToken == "" && guestErr != nil {
+		return boardsInfo{}, fmt.Errorf("request-guest-token: %w", guestErr)
+	}
+
+	state, infoErr := t.getWhiteboardInfo(client, hash)
 	if jwt == "" {
-		return boardsInfo{}, fmt.Errorf("token_%s not found", hash)
+		if signedInToken != "" && infoErr == nil {
+			jwt = signedInToken
+		} else if guestErr != nil {
+			return boardsInfo{}, fmt.Errorf("request-guest-token: %w", guestErr)
+		} else if infoErr != nil {
+			return boardsInfo{}, fmt.Errorf("get-whiteboard-info: %w", infoErr)
+		} else {
+			return boardsInfo{}, fmt.Errorf("token_%s not found", hash)
+		}
+	}
+	if infoErr != nil {
+		utils.Debugf("[BOARDS] get-whiteboard-info failed: %v", infoErr)
 	}
 	payload := jwtPayload(jwt)
 	userHash, _ := payload["u"].(string)
-
-	state, err := t.getWhiteboardInfo(client, hash)
-	if err != nil {
-		utils.Debugf("[BOARDS] get-whiteboard-info failed: %v", err)
-	}
 
 	var cookies []*http.Cookie
 	cookies = append(cookies, jar.Cookies(u)...)
@@ -320,14 +349,38 @@ func apiRequest(hash, action string, content interface{}) *http.Request {
 		"action":  action,
 		"content": base64.StdEncoding.EncodeToString(raw),
 	})
-	req, _ := http.NewRequest("POST", "https://"+boardsBase+"/api", bytes.NewReader(body))
+	req, _ := http.NewRequest("POST", boardsOrigin+"/api", bytes.NewReader(body))
 	req.Header.Set("User-Agent", boardsUA)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-	req.Header.Set("Referer", "https://"+boardsBase+"/guest/?hash="+hash)
-	req.Header.Set("Origin", "https://"+boardsBase)
+	req.Header.Set("Referer", boardsOrigin+"/guest/?hash="+hash)
+	req.Header.Set("Origin", boardsOrigin)
 	return req
+}
+
+func boardsAPIError(action string, body []byte) error {
+	var env struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &env) != nil || len(env.Error) == 0 || string(env.Error) == "null" {
+		return nil
+	}
+	var obj struct {
+		Code        int    `json:"code"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(env.Error, &obj) == nil && (obj.Code != 0 || obj.Description != "") {
+		if obj.Description != "" {
+			return fmt.Errorf("boards api %s error %d: %s", action, obj.Code, obj.Description)
+		}
+		return fmt.Errorf("boards api %s error %d", action, obj.Code)
+	}
+	var msg string
+	if json.Unmarshal(env.Error, &msg) == nil && msg != "" {
+		return fmt.Errorf("boards api %s error: %s", action, msg)
+	}
+	return fmt.Errorf("boards api %s error: %s", action, string(env.Error))
 }
 
 func (t *BoardsTransport) postAPI(client *http.Client, hash, action string, content interface{}) error {
@@ -336,15 +389,15 @@ func (t *BoardsTransport) postAPI(client *http.Client, hash, action string, cont
 		return err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
 		n := len(body)
 		if n > 200 {
 			n = 200
 		}
 		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body[:n]))
 	}
-	return nil
+	return boardsAPIError(action, body)
 }
 
 func (t *BoardsTransport) getWhiteboardInfo(client *http.Client, hash string) (map[string]string, error) {
@@ -353,9 +406,12 @@ func (t *BoardsTransport) getWhiteboardInfo(client *http.Client, hash string) (m
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	if apiErr := boardsAPIError("get-whiteboard-info", body); apiErr != nil {
+		return nil, apiErr
 	}
 
 	var info struct {
@@ -1061,19 +1117,25 @@ func (t *BoardsTransport) ApplyCookies(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
-	u, _ := url.Parse("https://" + boardsBase + "/")
 	jar, _ := cookiejar.New(nil)
-	cookies := make([]*http.Cookie, 0, len(values))
+	hostCookies := make([]*http.Cookie, 0, len(values))
+	yaCookies := make([]*http.Cookie, 0, len(values))
 	for k, v := range values {
-		cookies = append(cookies, &http.Cookie{Name: k, Value: v, Path: "/"})
+		hostCookies = append(hostCookies, &http.Cookie{Name: k, Value: v, Path: "/"})
+		yaCookies = append(yaCookies, &http.Cookie{Name: k, Value: v, Domain: ".yandex.ru", Path: "/"})
 	}
-	jar.SetCookies(u, cookies)
+	if u, err := url.Parse(boardsOrigin + "/"); err == nil {
+		jar.SetCookies(u, hostCookies)
+	}
+	if yu, err := url.Parse("https://yandex.ru/"); err == nil {
+		jar.SetCookies(yu, yaCookies)
+	}
 
 	t.jarMu.Lock()
 	t.cookieJar = jar
 	t.jarMu.Unlock()
 
-	utils.Debugf("[BOARDS] applied %d cookies, forcing reconnect", len(cookies))
+	utils.Debugf("[BOARDS] applied %d cookies, forcing reconnect", len(hostCookies))
 
 	if s := t.session.Load(); s != nil && s.Conn != nil {
 		_ = s.Conn.Close()

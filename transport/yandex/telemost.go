@@ -1688,7 +1688,8 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 // budget fixes, because that budget was never the bottleneck: real traffic
 // measured nowhere near saturating even the original 30fps*maxFramesPerTick
 // ceiling. 120fps cuts the per-hop wait to under 9ms.
-var publishFPS = envIntDefault("TELEMOST_FPS", 120)
+var publishFPS = envIntDefault("TELEMOST_FPS", 25)
+var vp8FrameMode = envOrDefault("TELEMOST_VP8_MODE", "frame")
 
 // rtpTimestampStep is how much the RTP timestamp advances per frame, at the
 // standard 90kHz video clock rate. It has to track publishFPS: advancing it
@@ -1796,19 +1797,44 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 		// well below its clock's rate.
 		gap := frameInterval / time.Duration(len(frames))
 		tickStart := time.Now()
-		for i, payload := range frames {
-			if i > 0 && publishPace {
-				if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
-					time.Sleep(d)
+		if t.shareCodecMime == webrtc.MimeTypeVP8 && vp8FrameMode != "kf" {
+			ts := t.nextShareTS()
+			cv, _ := t.getEncoder().gen.(*CanvasVideoGenerator)
+			var picID uint16
+			var tloIdx uint8
+			if cv != nil {
+				seqNum := cv.frameSeq.Add(1)
+				picID = uint16(seqNum & 0x7fff)
+				tloIdx = uint8(seqNum & 0xff)
+			}
+			isKF := sent%publishFPS == 0
+			for i, payload := range frames {
+				if i > 0 && publishPace {
+					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+						time.Sleep(d)
+					}
+				}
+				var pktBytes []byte
+				if cv != nil {
+					pktBytes = cv.GenerateFramePacket(payload, picID, tloIdx, isKF, i > 0)
+				} else {
+					pktBytes = t.getEncoder().GenerateKeyFrame(payload)
+				}
+				marker := i == len(frames)-1
+				if err := t.writeEncodedRTP(pktBytes, ts, marker); err != nil {
+					utils.Debugf("[Telemost] writeEncodedRTP: %v", err)
 				}
 			}
-			// Hand over the raw wire frame, not a VP8 frame: sendFrame does
-			// the wrapping. Passing an already-wrapped frame in here wrapped
-			// it twice, so the receiver saw an outer VP8 descriptor followed
-			// by a whole second VP8 frame, and decodeBatch read that inner
-			// frame's 0x90 payload descriptor as a batch version byte.
-			if err := t.sendFrame(payload); err != nil {
-				utils.Debugf("[Telemost] sendFrame: %v", err)
+		} else {
+			for i, payload := range frames {
+				if i > 0 && publishPace {
+					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+						time.Sleep(d)
+					}
+				}
+				if err := t.sendFrame(payload); err != nil {
+					utils.Debugf("[Telemost] sendFrame: %v", err)
+				}
 			}
 		}
 		sent++
@@ -2536,7 +2562,20 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 	enc := t.getEncoder()
 	frame := enc.GenerateKeyFrame(wire)
 
-	ts := t.nextShareTS()
+	return t.writeEncodedRTP(frame, t.nextShareTS(), true)
+}
+
+func (t *TelemostTransport) writeEncodedRTP(frame []byte, ts uint32, marker bool) error {
+	if len(frame) == 0 {
+		return nil
+	}
+	if t.sharingTrack == nil || t.publishPlan == nil {
+		return fmt.Errorf("publisher track not ready")
+	}
+	if !t.trackReady.Load() {
+		return fmt.Errorf("publisher PC not connected")
+	}
+
 	pt := t.sharePayloadT
 	if pt == 0 {
 		pt = uint8(t.sharingTrack.PayloadType())
@@ -2553,7 +2592,7 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 			PayloadType:    pt,
 			SequenceNumber: uint16(t.shareSeq.Add(1)),
 			Timestamp:      ts,
-			Marker:         true,
+			Marker:         marker,
 			SSRC:           layer.ssrc,
 		}
 		// RID: только там, где offer объявил a=rid:<x> send, и только под тем
